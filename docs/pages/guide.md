@@ -2,7 +2,7 @@
 
 Reserve several budgets in one call and share a server cooldown across workers.
 
-Run `bash scripts/check-examples.sh` in the library root to try each example in a separate consumer package. Start with the [installation instructions](start.md).
+Run `bash scripts/check-examples.sh` in the library root to run all examples together in a temporary consumer package. Start with the [installation instructions](start.md).
 
 ## Schedule requests
 
@@ -75,4 +75,29 @@ test "translate an absolute Retry-After date" {
 }
 ```
 
-See the [API reference](api.md) for the complete list of declarations.
+## Handle an invalid delay
+
+`Retry-After: 1.5` isn't a whole number of seconds. This example chooses a five-second fallback, then another response extends the pause. When the first timer fires at second 12, the worker must still wait. Set a retry budget in the scheduler so a bad upstream response can't keep a job alive forever.
+
+```blood
+namespace examples
+
+test "avoid a retry loop when Retry-After is malformed" {
+    let gate = httpquota.Gate.new()
+    let api = gate.add(60, 60, 0)?
+    let later = try gate.retry_after(api, "1.5", 1700000000, 7)
+    match later {
+        .Ok(_) => (),
+        .Err(.InvalidHeader) => gate.pause(api, 5, 7)?,
+        .Err(_) => { assert false; return },
+    }
+
+    let call = [httpquota.Charge { bucket: api }]
+    assert gate.acquire(call, 8)? == .Wait(4)
+    gate.pause(api, 10, 9)?
+    assert gate.acquire(call, 12)? == .Wait(7)
+    assert gate.acquire(call, 19)? == .Granted
+}
+```
+
+See the [API reference](api.md) for signatures and error handling.

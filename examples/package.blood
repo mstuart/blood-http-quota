@@ -1,0 +1,8 @@
+Package {
+    name: "examples"
+    toolchain: "0.0.27"
+    caps: []
+    deps: [
+        Dep { name: "httpquota", source: .Git { url: "https://github.com/mstuart/blood-http-quota.git", rev: "c8d27bdeb37025e50157b525ac733645549faf56" }, caps: [] }
+    ]
+}
