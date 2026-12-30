@@ -108,3 +108,79 @@ test "monotonic time is enforced across buckets and waits" {
     assert g.inspect(a, 60)?.remaining == 1
     assert g.acquire([Charge { bucket: a }], 50)? == .Granted
 }
+
+test "preview agrees with acquisition but never commits a future window" {
+    let g = Gate.new()
+    let a = g.add(1, 10, 0)?
+    let b = g.add(4, 5, 0)?
+    let charges = [Charge { bucket: a }, Charge { bucket: b, cost: 3 }]
+    assert g.preview(charges, 1)? == .Granted
+    assert g.acquire(charges, 1)? == .Granted
+    g.pause(b, 15, 1)?
+    assert g.preview(charges, 2)? == .Wait(14)
+    assert g.preview(charges, 20)? == .Granted
+    assert g.inspect(a, 1)?.remaining == 0
+    assert g.acquire(charges, 2)? == .Wait(14)
+    assert (try g.preview(charges, 1)) is .Err(.ClockReversed)
+    assert (try g.preview([charges[0], charges[0]], 30)) is .Err(.DuplicateBucket)
+    assert g.inspect(b, 2)?.remaining == 1
+}
+
+test "inspect all preserves ID order, window phase and the clock" {
+    let g = Gate.new()
+    assert g.inspect_all(50)?.is_empty()
+    let a = g.add(1, 10, 2)?
+    let b = g.add(3, 5, 2)?
+    assert g.bucket_count() == 2
+    g.pause(a, 10, 3)?
+    let views = g.inspect_all(8)?
+    assert views == [g.inspect(a, 8)?, g.inspect(b, 8)?]
+    assert (try g.inspect_all(2)) is .Err(.ClockReversed)
+    assert g.inspect(b, 3)?.resets_at == 7
+}
+
+test "a shared retry hint preserves longer pauses and independent balances" {
+    let g = Gate.new()
+    let a = g.add(1, 10, 0)?
+    let b = g.add(2, 20, 0)?
+    g.pause(a, 30, 0)?
+    g.retry_after_many([a, b], "Sun, 06 Nov 1994 08:49:37 GMT", 784111770, 2)?
+    assert g.inspect(a, 2)?.blocked_until == 30
+    assert g.inspect(b, 2)?.blocked_until == 9
+    assert g.acquire([Charge { bucket: b, cost: 2 }], 9)? == .Granted
+    assert g.acquire([Charge { bucket: a }], 9)? == .Wait(21)
+}
+
+test "invalid cooldown batches never mutate a prefix or advance time" {
+    let g = Gate.new()
+    let a = g.add(1, 10, 0)?
+    let b = g.add(2, 20, 0)?
+    let before = g.inspect_all(0)?
+    assert (try g.pause_many([], 1, 1)) is .Err(.InvalidBucket)
+    assert (try g.pause_many([a, b, a], 1, 1)) is .Err(.DuplicateBucket)
+    assert (try g.pause_many([a, b, 7], 1, 1)) is .Err(.InvalidBucket)
+    assert (try g.pause_many([a, b], std.u64.MAX, 1)) is .Err(.Overflow)
+    assert (try g.retry_after_many([a, b], "bad", 0, 1)) is .Err(.InvalidHeader)
+    assert g.inspect_all(0)? == before
+}
+
+test "a late window overflow cannot commit earlier cooldowns" {
+    let g = Gate.new()
+    let a = g.add(1, std.u64.MAX, 0)?
+    let b = g.add(1, 10, 0)?
+    let future = std.u64.MAX - 1
+    assert (try g.pause_many([a, b], 1, future)) is .Err(.Overflow)
+    assert g.inspect(a, 0)?.blocked_until == 0
+    assert (try g.inspect_all(future)) is .Err(.Overflow)
+    assert g.inspect(b, 0)?.remaining == 1
+}
+
+test "the largest cooldown batch is valid but oversized input is rejected first" {
+    let g = Gate.new()
+    let ids: Vec<u64> = []
+    for _ in 0u64..MAX_BUCKETS { ids.push(g.add(2, 10, 0)?) }
+    g.pause_many(ids, 7, 0)?
+    ids.push(0)
+    assert (try g.pause_many(ids, 12, 1)) is .Err(.TooManyBuckets)
+    for view in g.inspect_all(0)? { assert view.blocked_until == 7 }
+}

@@ -41,6 +41,9 @@ priv struct Bucket {
     blocked: u64 = 0
 }
 
+/// Maximum buckets per gate and maximum distinct entries per batch.
+pub const MAX_BUCKETS: u64 = 256
+
 /// All times are whole seconds. Serialize updates through one owner per gate.
 pub struct Gate {
     priv buckets: Vec<Bucket> = []
@@ -59,7 +62,7 @@ pub fn Gate.add(mut gate: Gate, capacity: u64, seconds: u64, now: u64) -> u64 fa
     if now < gate.last { fail .ClockReversed }
     if capacity == 0 || seconds == 0 { fail .InvalidWindow }
     let id = gate.buckets.len()
-    if id >= 256 { fail .TooManyBuckets }
+    if id >= MAX_BUCKETS { fail .TooManyBuckets }
     let until = plus(now, seconds)?
     gate.buckets.push(Bucket { capacity, seconds, until, left: capacity })
     gate.last = now
@@ -86,11 +89,20 @@ pub fn Gate.inspect(gate: Gate, id: u64, now: u64) -> Snapshot fails { Error } {
     gate.read(id, now)?
 }
 
-/// Debit every requested bucket together. A wait or error never consumes credit.
-pub fn Gate.acquire(mut gate: Gate, charges: [Charge], now: u64) -> Decision fails { Error } {
+/// Number of configured buckets, including those with no current credit.
+pub fn Gate.bucket_count(gate: Gate) -> u64 { gate.buckets.len() }
+
+/// Return snapshots in bucket ID order without advancing the gate clock.
+pub fn Gate.inspect_all(gate: Gate, now: u64) -> Vec<Snapshot> fails { Error } {
+    if now < gate.last { fail .ClockReversed }
+    let result: Vec<Snapshot> = []
+    for id in 0u64..gate.bucket_count() { result.push(gate.read(id, now)?) }
+    result
+}
+
+priv fn Gate.plan(gate: Gate, charges: [Charge], now: u64, mut pending: Vec<Snapshot>) -> Decision fails { Error } {
     if charges.len() == 0 { fail .InvalidCost }
-    if charges.len() > 256 { fail .TooManyBuckets }
-    let pending: Vec<Snapshot> = []
+    if charges.len() > MAX_BUCKETS { fail .TooManyBuckets }
     let seen = Set.new<u64>()
     let deadline = now
     for c in charges {
@@ -101,8 +113,22 @@ pub fn Gate.acquire(mut gate: Gate, charges: [Charge], now: u64) -> Decision fai
         if c.cost > s.remaining && s.resets_at > deadline { deadline = s.resets_at }
         pending.push(s)
     }
-    gate.last = now
     if deadline > now { return .Wait(deadline - now) }
+    .Granted
+}
+
+/// Check a batch without reserving credit or advancing the gate clock.
+pub fn Gate.preview(gate: Gate, charges: [Charge], now: u64) -> Decision fails { Error } {
+    let pending: Vec<Snapshot> = []
+    gate.plan(charges, now, mut pending)?
+}
+
+/// Debit every requested bucket together. A wait or error never consumes credit.
+pub fn Gate.acquire(mut gate: Gate, charges: [Charge], now: u64) -> Decision fails { Error } {
+    let pending: Vec<Snapshot> = []
+    let decision = gate.plan(charges, now, mut pending)?
+    gate.last = now
+    if decision is .Wait(_) { return decision }
     for i in 0u64..charges.len() {
         let c = charges[i]
         gate.buckets[c.bucket].until = pending[i].resets_at
@@ -113,16 +139,34 @@ pub fn Gate.acquire(mut gate: Gate, charges: [Charge], now: u64) -> Decision fai
 
 /// Apply a shared pause without shortening an outstanding pause.
 pub fn Gate.pause(mut gate: Gate, id: u64, delay: u64, now: u64) fails { Error } {
-    let s = gate.read(id, now)?
+    gate.pause_many([id], delay, now)?
+}
+
+/// Apply one cooldown atomically across a nonempty set of distinct buckets.
+pub fn Gate.pause_many(mut gate: Gate, ids: [u64], delay: u64, now: u64) fails { Error } {
+    if ids.len() == 0 { fail .InvalidBucket }
+    if ids.len() > MAX_BUCKETS { fail .TooManyBuckets }
+    let seen = Set.new<u64>()
+    for id in ids {
+        if !seen.insert(id) { fail .DuplicateBucket }
+        let _ = gate.read(id, now)?
+    }
     let until = plus(now, delay)?
-    if until > s.blocked_until { gate.buckets[id].blocked = until }
+    for id in ids {
+        if until > gate.buckets[id].blocked { gate.buckets[id].blocked = until }
+    }
     gate.last = now
 }
 
 /// Interpret Retry-After relative to a wall clock and enforce it on the gate clock.
 pub fn Gate.retry_after(mut gate: Gate, id: u64, value: str, unix: i64, now: u64) fails { Error } {
+    gate.retry_after_many([id], value, unix, now)?
+}
+
+/// Parse one provider hint and pause all affected buckets together.
+pub fn Gate.retry_after_many(mut gate: Gate, ids: [u64], value: str, unix: i64, now: u64) fails { Error } {
     let hint = try { httpheaders.parse_retry_after(value)? } catch { _ => fail .InvalidHeader }
-    gate.pause(id, hint.delay(unix), now)?
+    gate.pause_many(ids, hint.delay(unix), now)?
 }
 
 priv fn count(value: str) -> u64 fails { Error } {

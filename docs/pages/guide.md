@@ -101,3 +101,9 @@ test "avoid a retry loop when Retry-After is malformed" {
 ```
 
 See the [API reference](api.md) for signatures and error handling.
+
+## Choose work without spending credit
+
+When several queues share a gate, use `preview(charges, now)` for each candidate at the same clock reading. A wait of 12 seconds for one candidate need not prevent a different queue from running. Select a candidate, then call `acquire` and send only on `.Granted`. Two previews can both see the same last credit.
+
+Use `inspect_all(now)` for a consistent dashboard. Entry zero belongs to bucket zero. A positive balance can still have an active cooldown. If the provider says a 429 applies to both a tenant and an endpoint, pass those two IDs to `retry_after_many`. For a locally chosen fallback delay, use `pause_many`. Include only affected buckets. Both methods validate the whole batch before changing any deadline.
