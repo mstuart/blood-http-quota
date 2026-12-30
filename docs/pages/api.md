@@ -4,9 +4,49 @@ Use the `httpquota` namespace with Blood 0.0.27. The [guide](guide.md) shows how
 
 ## Limits
 
-Up to 256 stable buckets belong to each gate. Monotonic times and costs use unsigned 64-bit integers. The wall clock for `retry_after` uses signed Unix seconds. Supply 1–256 distinct charges per acquisition. Provider counts accept up to 64 bytes. Use one serialized owner. The gate has no implicit clock or lock.
+Up to `MAX_BUCKETS` (256) stable buckets belong to each gate. Monotonic times and costs use unsigned 64-bit integers. The wall clock for `retry_after` uses signed Unix seconds. Supply 1–256 distinct charges per acquisition. Provider counts accept up to 64 bytes. Use one serialized owner. The gate has no implicit clock or lock.
 
 ## Functions and methods
+
+### Gate.bucket_count
+
+Return the number of configured buckets including exhausted or paused ones.
+
+```text
+pub fn Gate.bucket_count(gate: Gate) -> u64
+```
+
+### Gate.inspect_all
+
+Read every bucket at the same time, in ID order. The result is empty for a new gate. The gate clock stays unchanged.
+
+```text
+pub fn Gate.inspect_all(gate: Gate, now: u64) -> Vec<Snapshot> fails { Error }
+```
+
+### Gate.pause_many
+
+Pause distinct bucket IDs together. Longer existing pauses remain in effect. Empty batches fail with `InvalidBucket`. Duplicates, excess IDs, invalid times and overflow leave the whole batch unchanged.
+
+```text
+pub fn Gate.pause_many(mut gate: Gate, ids: [u64], delay: u64, now: u64) fails { Error }
+```
+
+### Gate.preview
+
+Compute the same decision as `acquire` without spending credit or advancing time. The decision is advisory. Call `acquire` again before sending work.
+
+```text
+pub fn Gate.preview(gate: Gate, charges: [Charge], now: u64) -> Decision fails { Error }
+```
+
+### Gate.retry_after_many
+
+Parse one Retry-After value for multiple buckets. The same clock conversion as `retry_after` applies. An invalid hint leaves the clock and all buckets unchanged.
+
+```text
+pub fn Gate.retry_after_many(mut gate: Gate, ids: [u64], value: str, unix: i64, now: u64) fails { Error }
+```
 
 ### Gate.acquire
 
