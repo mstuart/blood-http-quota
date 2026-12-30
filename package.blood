@@ -1,0 +1,10 @@
+Package {
+    name: "httpquota"
+    version: "0.1.0"
+    toolchain: "0.0.27"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "httpheaders", source: .Git { url: "https://github.com/mstuart/blood-http-headers.git", rev: "d817634869255321c97abeb8ae2743d341296df0" }, caps: [] }
+    ]
+}

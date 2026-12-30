@@ -1,0 +1,12 @@
+namespace examples
+
+test "share an upstream cooldown between workers" {
+    let gate = httpquota.Gate.new()
+    let api = gate.add(10, 60, 0)?
+    let call = [httpquota.Charge { bucket: api }]
+    assert gate.acquire(call, 0)? == .Granted
+    gate.retry_after(api, "12", 1700000000, 1)?
+    assert gate.acquire(call, 2)? == .Wait(11)
+    assert gate.acquire(call, 13)? == .Granted
+    assert gate.inspect(api, 13)?.remaining == 8
+}

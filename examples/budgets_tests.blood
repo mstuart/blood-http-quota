@@ -1,0 +1,15 @@
+namespace examples
+
+test "reserve request and token budgets together" {
+    let gate = httpquota.Gate.new()
+    let calls = gate.add(20, 60, 0)?
+    let tokens = gate.add(1000, 30, 0)?
+    let job = [
+        httpquota.Charge { bucket: calls },
+        httpquota.Charge { bucket: tokens, cost: 600 },
+    ]
+    assert gate.acquire(job, 2)? == .Granted
+    assert gate.acquire(job, 3)? == .Wait(27)
+    assert gate.inspect(calls, 3)?.remaining == 19
+    assert gate.acquire(job, 30)? == .Granted
+}

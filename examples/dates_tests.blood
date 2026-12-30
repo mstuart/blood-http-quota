@@ -1,0 +1,8 @@
+namespace examples
+
+test "translate an absolute Retry-After date" {
+    let gate = httpquota.Gate.new()
+    let bucket = gate.add(20, 60, 1)?
+    gate.retry_after(bucket, "Sun, 06 Nov 1994 08:49:37 GMT", 784111770, 1)?
+    assert gate.inspect(bucket, 1)?.blocked_until == 8
+}

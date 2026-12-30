@@ -1,0 +1,110 @@
+namespace httpquota
+
+test "failed multi-bucket acquisition waits for the last deadline" {
+    let g = Gate.new()
+    let a = g.add(1, 10, 0)?
+    let b = g.add(2, 60, 0)?
+    let both = [Charge { bucket: a }, Charge { bucket: b }]
+    assert g.acquire(both, 0)? == .Granted
+    g.pause(b, 14, 1)?
+    assert g.acquire(both, 2)? == .Wait(13)
+    assert g.inspect(b, 2)?.remaining == 1
+    assert g.acquire(both, 15)? == .Granted
+    assert g.acquire(both, 16)? == .Wait(44)
+}
+
+test "unsent work cannot consume credit" {
+    let g = Gate.new()
+    let b = g.add(10, 30, 0)?
+    assert (try g.acquire([], 1)) is .Err(.InvalidCost)
+    assert (try g.acquire([Charge { bucket: b, cost: 0 }], 1)) is .Err(.InvalidCost)
+    assert (try g.acquire([Charge { bucket: b, cost: 11 }], 1)) is .Err(.InvalidCost)
+    assert (try g.acquire([Charge { bucket: b }, Charge { bucket: b }], 1)) is .Err(.DuplicateBucket)
+    assert (try g.acquire([Charge { bucket: b }, Charge { bucket: 9 }], 1)) is .Err(.InvalidBucket)
+    assert g.inspect(b, 0)?.remaining == 10
+}
+
+test "unused windows preserve phase even after long gaps" {
+    let g = Gate.new()
+    let id = g.add(1, 10, 3)?
+    let request = [Charge { bucket: id }]
+    assert g.acquire(request, 3)? == .Granted
+    assert g.acquire(request, 12)? == .Wait(1)
+    assert g.acquire(request, 13)? == .Granted
+    assert g.acquire(request, 12345)? == .Granted
+    assert g.inspect(id, 12345)?.resets_at == 12353
+    assert g.inspect(id, 12353)?.remaining == 1
+}
+
+test "cooldown survives reset and only increases" {
+    let g = Gate.new()
+    let id = g.add(1, 5, 0)?
+    g.retry_after(id, "20", 111, 0)?
+    g.pause(id, 1, 1)?
+    g.retry_after(id, "Sun, 06 Nov 1994 08:49:37 GMT", 784111780, 2)?
+    assert g.acquire([Charge { bucket: id }], 10)? == .Wait(10)
+    assert g.inspect(id, 20)?.blocked_until == 0
+    assert g.acquire([Charge { bucket: id }], 20)? == .Granted
+}
+
+test "out of order provider responses cannot issue extra credits" {
+    let g = Gate.new()
+    let id = g.add(10, 60, 0)?
+    g.observe(id, " 2 ", "200", 100, 0)?
+    g.observe(id, "7", "160", 101, 1)?
+    g.observe(id, "0", "101", 102, 2)?
+    assert g.inspect(id, 2)?.remaining == 2
+    assert g.inspect(id, 2)?.resets_at == 100
+    assert g.acquire([Charge { bucket: id, cost: 2 }], 2)? == .Granted
+    assert g.acquire([Charge { bucket: id }], 3)? == .Wait(97)
+    assert g.inspect(id, 100)?.remaining == 10
+}
+
+test "absolute dates convert to a relative pause" {
+    let g = Gate.new()
+    let id = g.add(1, 10, 2)?
+    g.retry_after(id, "Sun, 06 Nov 1994 08:49:37 GMT", 784111770, 2)?
+    assert g.inspect(id, 2)?.blocked_until == 9
+}
+
+test "bad headers leave the gate usable" {
+    let g = Gate.new()
+    let b = g.add(1, 60, 0)?
+    for bad in ["", "-1", "+1", "1.0", "1 2", "1\n", "18446744073709551616"] {
+        assert (try g.observe(b, bad, "1", 0, 1)) is .Err(.InvalidHeader)
+        assert (try g.observe(b, "1", bad, 0, 1)) is .Err(.InvalidHeader)
+        assert (try g.retry_after(b, bad, 0, 1)) is .Err(.InvalidHeader)
+    }
+    assert g.acquire([Charge { bucket: b }], 0)? == .Granted
+}
+
+test "resource caps and zero windows" {
+    let g = Gate.new()
+    assert (try g.add(0, 1, 0)) is .Err(.InvalidWindow)
+    assert (try g.add(1, 0, 0)) is .Err(.InvalidWindow)
+    for i in 0u64..256u64 { assert g.add(1, 1, 0)? == i }
+    assert (try g.add(1, 1, 0)) is .Err(.TooManyBuckets)
+}
+
+test "arithmetic fails safely at the maximum time" {
+    let g = Gate.new()
+    assert (try g.add(1, 1, std.u64.MAX)) is .Err(.Overflow)
+    let id = g.add(2, 10, 0)?
+    assert (try g.pause(id, std.u64.MAX, 1)) is .Err(.Overflow)
+    assert (try g.inspect(id, std.u64.MAX)) is .Err(.Overflow)
+    assert (try g.observe(id, "0", "18446744073709551615", 0, 1)) is .Err(.Overflow)
+    assert g.inspect(id, 0)?.remaining == 2
+}
+
+test "monotonic time is enforced across buckets and waits" {
+    let g = Gate.new()
+    let a = g.add(1, 2, 3)?
+    let b = g.add(1, 2, 4)?
+    g.pause(b, 100, 5)?
+    assert g.acquire([Charge { bucket: b }], 50)? == .Wait(55)
+    assert (try g.inspect(a, 49)) is .Err(.ClockReversed)
+    assert (try g.add(1, 1, 49)) is .Err(.ClockReversed)
+    assert (try g.pause(a, 1, 49)) is .Err(.ClockReversed)
+    assert g.inspect(a, 60)?.remaining == 1
+    assert g.acquire([Charge { bucket: a }], 50)? == .Granted
+}

@@ -1,0 +1,78 @@
+# Quota guide
+
+Reserve several budgets in one call and share a server cooldown across workers.
+
+Run `bash scripts/check-examples.sh` in the library root to try each example in a separate consumer package. Start with the [installation instructions](start.md).
+
+## Schedule requests
+
+Give one scheduler exclusive access to a `Gate`. Create a bucket for each account, endpoint, or token budget. Keep the returned IDs with that gate. Use whole monotonic seconds for `now` across all calls. Use Unix seconds for the wall clock when interpreting absolute response dates.
+
+1. Call `acquire` with every charge for the request. A grant debits all buckets together. A wait or error consumes no credit.
+2. Send the request on `.Granted`. On `.Wait(seconds)`, schedule another attempt and check again. A wait doesn't reserve a place in a queue. Cancel by dropping the waiting job.
+3. Apply `retry_after` to the affected bucket when the server asks clients to pause. Use `observe` for the GitHub pair `X-RateLimit-Remaining` and `X-RateLimit-Reset`. The reset value must be a Unix timestamp in seconds.
+
+The gate never sleeps or performs I/O. It doesn't provide a mutex, persistence, cross-process synchronization, fairness or automatic refunds. Reset the state explicitly when you replace an account or change its quota.
+
+## Interpret deadlines
+
+Local windows start at `add` and advance by fixed durations, including across idle periods. Cooldowns survive window resets. The gate returns the longest applicable delay. An unexpired server window can extend the current deadline and reduce remaining credits. A late response can't raise the available budget. This conservative rule may keep credits unavailable longer than the server requires.
+
+A gate holds up to 256 stable bucket IDs. A call accepts 1–256 distinct charges, each from one unit up to its bucket capacity. Invalid headers, clock reversal and timestamp overflow fail before the gate changes. Treat an error as a scheduling decision for your application. Never retry in a tight loop.
+
+See the [GitHub rate limit documentation](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) and [Retry-After](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3).
+
+## Reserve request and token budgets together
+
+A token shortage must leave the request budget unchanged. Combine both charges in one acquisition.
+
+```blood
+namespace examples
+
+test "reserve request and token budgets together" {
+    let gate = httpquota.Gate.new()
+    let calls = gate.add(20, 60, 0)?
+    let tokens = gate.add(1000, 30, 0)?
+    let job = [
+        httpquota.Charge { bucket: calls },
+        httpquota.Charge { bucket: tokens, cost: 600 },
+    ]
+    assert gate.acquire(job, 2)? == .Granted
+    assert gate.acquire(job, 3)? == .Wait(27)
+    assert gate.inspect(calls, 3)?.remaining == 19
+    assert gate.acquire(job, 30)? == .Granted
+}
+```
+
+## Extend a window from GitHub rate limit headers
+
+Pass decimal remaining units and an absolute Unix reset in seconds. Ignore expired observations and never credit an active window from a late response.
+
+```blood
+namespace examples
+
+test "extend a window from GitHub rate limit headers" {
+    let gate = httpquota.Gate.new()
+    let core = gate.add(60, 60, 0)?
+    gate.observe(core, "0", "1700000120", 1700000000, 10)?
+    assert gate.acquire([httpquota.Charge { bucket: core }], 20)? == .Wait(110)
+    assert gate.inspect(core, 130)?.remaining == 60
+}
+```
+
+## Translate an absolute Retry-After date
+
+Convert an HTTP date using the current wall clock. Keep the scheduling deadline on the monotonic clock.
+
+```blood
+namespace examples
+
+test "translate an absolute Retry-After date" {
+    let gate = httpquota.Gate.new()
+    let bucket = gate.add(20, 60, 1)?
+    gate.retry_after(bucket, "Sun, 06 Nov 1994 08:49:37 GMT", 784111770, 1)?
+    assert gate.inspect(bucket, 1)?.blocked_until == 8
+}
+```
+
+See the [API reference](api.md) for the complete list of declarations.

@@ -1,0 +1,151 @@
+namespace httpquota
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidWindow
+    InvalidCost
+    InvalidBucket
+    DuplicateBucket
+    TooManyBuckets
+    InvalidHeader
+    ClockReversed
+    Overflow
+}
+
+@derive(Copy, Eq, Show)
+pub enum Decision {
+    Granted
+    Wait(u64)
+}
+
+/// A request may charge different amounts against its token and request budgets.
+@derive(Copy, Eq, Show)
+pub struct Charge {
+    pub bucket: u64
+    pub cost: u64 = 1
+}
+
+@derive(Copy, Eq, Show)
+pub struct Snapshot {
+    pub remaining: u64
+    pub resets_at: u64
+    pub blocked_until: u64
+}
+
+@derive(Copy)
+priv struct Bucket {
+    capacity: u64
+    seconds: u64
+    until: u64
+    left: u64
+    blocked: u64 = 0
+}
+
+/// All times are whole seconds. Serialize updates through one owner per gate.
+pub struct Gate {
+    priv buckets: Vec<Bucket> = []
+    priv last: u64 = 0
+}
+
+pub fn Gate.new() -> Gate { Gate {} }
+
+priv fn plus(a: u64, b: u64) -> u64 fails { Error } {
+    if b > std.u64.MAX - a { fail .Overflow }
+    a + b
+}
+
+/// Start a local fixed window. Return the stable bucket number for this gate.
+pub fn Gate.add(mut gate: Gate, capacity: u64, seconds: u64, now: u64) -> u64 fails { Error } {
+    if now < gate.last { fail .ClockReversed }
+    if capacity == 0 || seconds == 0 { fail .InvalidWindow }
+    let id = gate.buckets.len()
+    if id >= 256 { fail .TooManyBuckets }
+    let until = plus(now, seconds)?
+    gate.buckets.push(Bucket { capacity, seconds, until, left: capacity })
+    gate.last = now
+    id
+}
+
+priv fn Gate.read(gate: Gate, id: u64, now: u64) -> Snapshot fails { Error } {
+    if now < gate.last { fail .ClockReversed }
+    if id >= gate.buckets.len() { fail .InvalidBucket }
+    let b = gate.buckets[id]
+    let reset = b.until
+    let remaining = b.left
+    if now >= reset {
+        let delta = b.seconds - ((now - reset) % b.seconds)
+        reset = plus(now, delta)?
+        remaining = b.capacity
+    }
+    let blocked = if b.blocked > now { b.blocked } else { 0u64 }
+    Snapshot { remaining, resets_at: reset, blocked_until: blocked }
+}
+
+/// Inspect a bucket without reserving a request or advancing the gate clock.
+pub fn Gate.inspect(gate: Gate, id: u64, now: u64) -> Snapshot fails { Error } {
+    gate.read(id, now)?
+}
+
+/// Debit every requested bucket together. A wait or error never consumes credit.
+pub fn Gate.acquire(mut gate: Gate, charges: [Charge], now: u64) -> Decision fails { Error } {
+    if charges.len() == 0 { fail .InvalidCost }
+    if charges.len() > 256 { fail .TooManyBuckets }
+    let pending: Vec<Snapshot> = []
+    let seen = Set.new<u64>()
+    let deadline = now
+    for c in charges {
+        if !seen.insert(c.bucket) { fail .DuplicateBucket }
+        let s = gate.read(c.bucket, now)?
+        if c.cost == 0 || c.cost > gate.buckets[c.bucket].capacity { fail .InvalidCost }
+        if s.blocked_until > deadline { deadline = s.blocked_until }
+        if c.cost > s.remaining && s.resets_at > deadline { deadline = s.resets_at }
+        pending.push(s)
+    }
+    gate.last = now
+    if deadline > now { return .Wait(deadline - now) }
+    for i in 0u64..charges.len() {
+        let c = charges[i]
+        gate.buckets[c.bucket].until = pending[i].resets_at
+        gate.buckets[c.bucket].left = pending[i].remaining - c.cost
+    }
+    .Granted
+}
+
+/// Apply a shared pause without shortening an outstanding pause.
+pub fn Gate.pause(mut gate: Gate, id: u64, delay: u64, now: u64) fails { Error } {
+    let s = gate.read(id, now)?
+    let until = plus(now, delay)?
+    if until > s.blocked_until { gate.buckets[id].blocked = until }
+    gate.last = now
+}
+
+/// Interpret Retry-After relative to a wall clock and enforce it on the gate clock.
+pub fn Gate.retry_after(mut gate: Gate, id: u64, value: str, unix: i64, now: u64) fails { Error } {
+    let hint = try { httpheaders.parse_retry_after(value)? } catch { _ => fail .InvalidHeader }
+    gate.pause(id, hint.delay(unix), now)?
+}
+
+priv fn count(value: str) -> u64 fails { Error } {
+    if value.len() == 0 || value.len() > 64 { fail .InvalidHeader }
+    let trimmed = std.text.trim_view(value)
+    if trimmed.is_empty() { fail .InvalidHeader }
+    let raw: [u8] = value
+    for c in raw {
+        if c != ' ' && c != '\t' && (c < '0' || c > '9') { fail .InvalidHeader }
+    }
+    try { std.text.parse_u64(trimmed)? } catch { _ => fail .InvalidHeader }
+}
+
+/// Consume GitHub-style Remaining and Reset (Unix seconds) together. A response
+/// can lower the active budget or extend the window, never grant new credits.
+pub fn Gate.observe(mut gate: Gate, id: u64, remaining: str, reset: str, unix: u64, now: u64) fails { Error } {
+    let left = count(remaining)?
+    let epoch = count(reset)?
+    let s = gate.read(id, now)?
+    if epoch > unix {
+        let until = plus(now, epoch - unix)?
+        gate.buckets[id].left = if left < s.remaining { left } else { s.remaining }
+        gate.buckets[id].until = if until > s.resets_at { until } else { s.resets_at }
+    }
+    gate.last = now
+}

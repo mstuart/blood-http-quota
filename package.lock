@@ -1,0 +1,11 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "httpheaders"
+      url: "https://github.com/mstuart/blood-http-headers.git"
+      version: "0.1.0"
+      commit: "d817634869255321c97abeb8ae2743d341296df0"
+      hash: "blake3:6240f1ca9a6770b0b5549972c7d0e8cadc8773687a86ef529dca95fa19be4b37"
+    }
+  ]
+}

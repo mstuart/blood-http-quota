@@ -1,0 +1,9 @@
+namespace examples
+
+test "extend a window from GitHub rate limit headers" {
+    let gate = httpquota.Gate.new()
+    let core = gate.add(60, 60, 0)?
+    gate.observe(core, "0", "1700000120", 1700000000, 10)?
+    assert gate.acquire([httpquota.Charge { bucket: core }], 20)? == .Wait(110)
+    assert gate.inspect(core, 130)?.remaining == 60
+}
